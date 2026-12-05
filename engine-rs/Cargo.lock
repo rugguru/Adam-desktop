@@ -112,6 +112,20 @@ version = "0.0.0"
 [[package]]
 name = "adam-fairplay"
 version = "0.0.0"
+dependencies = [
+ "adam-alacstream",
+ "adam-core",
+ "adam-drm",
+ "adam-hls",
+ "adam-http",
+ "adam-mp4",
+ "aes",
+ "anyhow",
+ "base64 0.22.1",
+ "cbc",
+ "flate2",
+ "serde_json",
+]
 
 [[package]]
 name = "adam-hls"
