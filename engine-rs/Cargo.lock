@@ -18,6 +18,15 @@ dependencies = [
 [[package]]
 name = "adam-ampapi"
 version = "0.0.0"
+dependencies = [
+ "adam-core",
+ "adam-http",
+ "anyhow",
+ "flate2",
+ "regex",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "adam-appdir"
@@ -37,6 +46,7 @@ dependencies = [
  "anyhow",
  "criterion",
  "flate2",
+ "serde",
  "serde_json",
  "yaml-rust2",
 ]
