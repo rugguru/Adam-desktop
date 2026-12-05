@@ -53,3 +53,11 @@ cargo run -p adam-server -- --api 20030
 - ALAC/lossless behaviour must be byte-identical to the Go engine.
 - Dependencies are added only when code uses them. Do not copy code from other Rust projects.
 - `engine-rs/target/` is never committed.
+
+## Concurrency model
+
+The media pipeline is blocking: sources and stages use `std::io::Read`/`Write` on OS threads joined by
+in-memory pipes (`adam_core::pipe`), the way the Go engine uses goroutines and `io.Pipe`. Cancellation,
+deadlines and context values travel in `adam_core::context::Context`. Only the HTTP server layer is
+async; it hands work to these threads. This keeps libvlc and FairPlay FFI calls (which block) simple and
+lets the Rust code follow the Go code line by line.
