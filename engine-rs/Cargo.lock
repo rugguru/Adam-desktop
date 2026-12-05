@@ -3,6 +3,16 @@
 version = 4
 
 [[package]]
+name = "adam-alacstream"
+version = "0.0.0"
+dependencies = [
+ "adam-mp4",
+ "base64 0.22.1",
+ "flate2",
+ "serde_json",
+]
+
+[[package]]
 name = "adam-ampapi"
 version = "0.0.0"
 
