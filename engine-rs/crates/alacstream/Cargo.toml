@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+adam-core = { path = "../core" }
 adam-mp4 = { path = "../mp4" }
 
 [dev-dependencies]
