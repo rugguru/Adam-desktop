@@ -108,6 +108,14 @@ version = "0.0.0"
 [[package]]
 name = "adam-lyrics"
 version = "0.0.0"
+dependencies = [
+ "adam-core",
+ "adam-http",
+ "anyhow",
+ "base64 0.22.1",
+ "flate2",
+ "serde_json",
+]
 
 [[package]]
 name = "adam-mp4"
