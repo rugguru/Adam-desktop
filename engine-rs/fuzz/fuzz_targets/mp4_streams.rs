@@ -30,6 +30,11 @@ impl Read for Zeros {
 }
 
 fuzz_target!(|data: &[u8]| {
+    // Whole files, normal and lazy.
+    if let Ok(mut f) = adam_mp4::decode_file(&mut Cursor::new(data), adam_mp4::DecodeFlags::default()) {
+        let _ = f.encode(&mut Vec::new());
+    }
+    let _ = adam_mp4::decode_file_lazy(&mut Cursor::new(data), adam_mp4::DecodeFlags { start_on_moof: true });
     let mut r = Cursor::new(data);
     let mut off = 0;
     for _ in 0..64 {
