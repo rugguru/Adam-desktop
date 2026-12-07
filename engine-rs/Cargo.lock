@@ -181,6 +181,13 @@ dependencies = [
 [[package]]
 name = "adam-playback"
 version = "0.0.0"
+dependencies = [
+ "adam-core",
+ "anyhow",
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "adam-prefetch"
