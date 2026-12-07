@@ -108,6 +108,18 @@ version = "0.0.0"
 [[package]]
 name = "adam-export"
 version = "0.0.0"
+dependencies = [
+ "adam-core",
+ "adam-playback",
+ "anyhow",
+ "getrandom 0.4.3",
+ "regex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+]
 
 [[package]]
 name = "adam-fairplay"
