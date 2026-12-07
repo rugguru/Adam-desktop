@@ -104,6 +104,17 @@ dependencies = [
 [[package]]
 name = "adam-dsp"
 version = "0.0.0"
+dependencies = [
+ "adam-appdir",
+ "adam-core",
+ "adam-http",
+ "anyhow",
+ "base64 0.22.1",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "adam-export"
