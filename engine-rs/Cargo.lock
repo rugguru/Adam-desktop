@@ -109,8 +109,11 @@ version = "0.0.0"
 name = "adam-export"
 version = "0.0.0"
 dependencies = [
+ "adam-ampapi",
  "adam-core",
+ "adam-diskcache",
  "adam-http",
+ "adam-lyrics",
  "adam-playback",
  "anyhow",
  "base64 0.22.1",
