@@ -49,6 +49,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "adam-archtest"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "adam-core"
 version = "0.0.0"
 dependencies = [
@@ -114,6 +121,15 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "adam-e2e"
+version = "0.0.0"
+dependencies = [
+ "adam-core",
+ "anyhow",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -276,10 +292,16 @@ dependencies = [
 [[package]]
 name = "adam-vlc"
 version = "0.0.0"
+dependencies = [
+ "adam-vlc-sys",
+]
 
 [[package]]
 name = "adam-vlc-sys"
 version = "0.0.0"
+dependencies = [
+ "libloading",
+]
 
 [[package]]
 name = "adler2"
