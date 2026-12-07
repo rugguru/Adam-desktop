@@ -119,12 +119,14 @@ dependencies = [
  "adam-hls",
  "adam-http",
  "adam-mp4",
+ "adam-streams",
  "aes",
  "anyhow",
  "base64 0.22.1",
  "cbc",
  "flate2",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
