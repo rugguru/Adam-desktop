@@ -110,8 +110,10 @@ name = "adam-export"
 version = "0.0.0"
 dependencies = [
  "adam-core",
+ "adam-http",
  "adam-playback",
  "anyhow",
+ "base64 0.22.1",
  "getrandom 0.4.3",
  "regex",
  "rustix",
