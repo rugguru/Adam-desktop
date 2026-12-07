@@ -263,7 +263,13 @@ name = "adam-server"
 version = "0.0.0"
 dependencies = [
  "adam-core",
+ "adam-diskcache",
  "adam-drm",
+ "adam-export",
+ "adam-library",
+ "adam-playback",
+ "adam-prefetch",
+ "adam-vlc",
  "anyhow",
  "bytes",
  "getrandom 0.4.3",
