@@ -262,6 +262,7 @@ dependencies = [
 name = "adam-server"
 version = "0.0.0"
 dependencies = [
+ "adam-appdir",
  "adam-core",
  "adam-diskcache",
  "adam-drm",
@@ -269,6 +270,7 @@ dependencies = [
  "adam-library",
  "adam-playback",
  "adam-prefetch",
+ "adam-streams",
  "adam-vlc",
  "anyhow",
  "bytes",

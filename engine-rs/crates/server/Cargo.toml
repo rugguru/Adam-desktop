@@ -15,6 +15,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+adam-appdir = { path = "../appdir" }
 adam-core = { path = "../core" }
 adam-diskcache = { path = "../diskcache" }
 adam-drm = { path = "../drm" }
@@ -22,6 +23,7 @@ adam-export = { path = "../export" }
 adam-library = { path = "../library" }
 adam-playback = { path = "../playback" }
 adam-prefetch = { path = "../prefetch" }
+adam-streams = { path = "../streams" }
 adam-vlc = { path = "../vlc" }
 anyhow = "1.0.105"
 bytes = "1"
