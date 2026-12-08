@@ -275,6 +275,7 @@ dependencies = [
  "adam-http",
  "adam-library",
  "adam-lyrics",
+ "adam-mp4",
  "adam-playback",
  "adam-prefetch",
  "adam-streams",
