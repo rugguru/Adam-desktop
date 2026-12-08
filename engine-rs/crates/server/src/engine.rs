@@ -9,7 +9,9 @@ use adam_core::context::{Canceller, Context};
 use adam_core::ring::Buffer;
 use adam_diskcache::Cache;
 use adam_drm::manager::DrmManager;
+use adam_http::HttpGet;
 use adam_library::Store;
+use adam_lyrics::Lyrics;
 use adam_prefetch::Scheduler;
 use adam_vlc::Player;
 
@@ -34,6 +36,9 @@ pub struct Engine {
     pub lib_store: Option<Arc<Store>>,
     /// The Apple catalog client (developer token lookup).
     pub amp: Option<Arc<Api>>,
+    pub lyrics: Option<Arc<Lyrics>>,
+    /// `artworkClient`: proxies artwork and the artist catalog (10 s timeout).
+    pub artwork_http: Option<Arc<dyn HttpGet>>,
     /// The bearer token cached from the most recent browser request.
     cached_token: Mutex<String>,
     /// The MusicKit JS Music-User-Token pushed by the renderer.
@@ -62,12 +67,33 @@ impl Engine {
             vlc: None,
             lib_store: None,
             amp: None,
+            lyrics: None,
+            artwork_http: None,
             cached_token: Mutex::new(String::new()),
             mk_music_token: Mutex::new(String::new()),
             media_user_token: Mutex::new(String::new()),
             shutdown_ctx,
             shutdown,
         }
+    }
+
+    /// The clients that reach Apple: catalog, lyrics and the artwork proxy.
+    pub fn with_network(mut self) -> Engine {
+        let plain: Arc<dyn HttpGet> = Arc::new(adam_http::Client::new(Duration::from_secs(30)));
+        self.amp = Some(Arc::new(Api::new(plain.clone())));
+        self.lyrics = Some(Arc::new(Lyrics::new(plain)));
+        self.artwork_http = Some(Arc::new(adam_http::Client::new(Duration::from_secs(10))));
+        self
+    }
+
+    /// `storefront`: the session's storefront id, normalised (empty when there is none).
+    pub fn storefront(&self) -> String {
+        let Some(dm) = &self.dm else { return String::new() };
+        let sf = dm.session().read_storefront_id();
+        if sf.is_empty() {
+            return sf;
+        }
+        adam_drm::session::normalize_storefront_id(&sf).to_owned()
     }
 
     /// `token`: the cached bearer token.

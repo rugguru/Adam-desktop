@@ -21,7 +21,9 @@ adam-core = { path = "../core" }
 adam-diskcache = { path = "../diskcache" }
 adam-drm = { path = "../drm" }
 adam-export = { path = "../export" }
+adam-http = { path = "../http" }
 adam-library = { path = "../library" }
+adam-lyrics = { path = "../lyrics" }
 adam-playback = { path = "../playback" }
 adam-prefetch = { path = "../prefetch" }
 adam-streams = { path = "../streams" }
