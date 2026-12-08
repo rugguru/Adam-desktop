@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+zeroize = "1"
 adam-core = { path = "../core" }
 adam-drm-sys = { path = "../drm-sys" }
 anyhow = "1.0.105"
