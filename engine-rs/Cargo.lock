@@ -8,6 +8,8 @@ version = "0.0.0"
 dependencies = [
  "adam-alac",
  "adam-mp4",
+ "aes",
+ "cbc",
  "sha2 0.10.9",
  "symphonia-codec-alac",
  "symphonia-core",
@@ -175,6 +177,7 @@ dependencies = [
 name = "adam-fairplay"
 version = "0.0.0"
 dependencies = [
+ "adam-alac",
  "adam-alacstream",
  "adam-core",
  "adam-drm",
