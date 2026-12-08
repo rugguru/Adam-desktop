@@ -14,3 +14,11 @@ workspace = true
 adam-core = { path = "../core" }
 anyhow = "1.0.105"
 sha2 = "0.10"
+
+[dev-dependencies]
+adam-apple = { path = "../apple" }
+adam-http = { path = "../http" }
+adam-mp4 = { path = "../mp4" }
+adam-playback = { path = "../playback" }
+adam-server = { path = "../server" }
+serde_json = "1.0.157"

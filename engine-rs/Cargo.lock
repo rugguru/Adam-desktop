@@ -127,8 +127,14 @@ dependencies = [
 name = "adam-e2e"
 version = "0.0.0"
 dependencies = [
+ "adam-apple",
  "adam-core",
+ "adam-http",
+ "adam-mp4",
+ "adam-playback",
+ "adam-server",
  "anyhow",
+ "serde_json",
  "sha2 0.10.9",
 ]
 
