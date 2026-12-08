@@ -288,6 +288,7 @@ dependencies = [
 name = "adam-server"
 version = "0.0.0"
 dependencies = [
+ "adam-alac",
  "adam-ampapi",
  "adam-appdir",
  "adam-apple",
@@ -303,7 +304,11 @@ dependencies = [
  "adam-lyrics",
  "adam-mp4",
  "adam-playback",
+ "adam-player",
  "adam-prefetch",
+ "adam-sink",
+ "adam-sink-alsa",
+ "adam-sink-wasapi",
  "adam-streams",
  "adam-vlc",
  "anyhow",
