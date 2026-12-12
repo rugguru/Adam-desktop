@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { ensurePrivateDir } from '../../private-fs.mjs';
+import { writeFileAtomicSync } from '../../atomic-write.mjs';
 import vm from 'node:vm';
 import { installDom } from '../helpers/dom-stub.mjs';
 
@@ -11,9 +15,9 @@ function body(name) {
     const start = source.indexOf(`    function ${name}(`);
     return source.slice(start, source.indexOf('\n    }', start) + 6);
 }
-function setup(prefs, ready = true) {
+function setup(prefs, ready = true, bridge = {}) {
     const toggles = [], resets = [], writes = [], flags = [];
-    env.window.adamBridge = { setTweak: (key, value) => writes.push([key, value]) };
+    env.window.adamBridge = { ...bridge, setTweak(key, value) { writes.push([key, value]); bridge.setTweak?.(key, value); } };
     const context = vm.createContext({
         ...primitives, document: env.document, window: env.window,
         _svgReset: '', _streamingQuality: prefs['streaming-quality'] ?? 'lossless',
@@ -82,4 +86,79 @@ test('an unavailable DRM session leaves the saved hi-res preference intact', () 
     assert.equal(s.toggle.style.pointerEvents, 'none');
     assert.equal(s.prefs['streaming-quality'], 'hi-res-lossless');
     assert.deepEqual(s.writes, []);
+});
+
+
+function profile(t) {
+    const dir = mkdtempSync(path.join(tmpdir(), 'adam-quality-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const main = readFileSync(new URL('../../main.mjs', import.meta.url), 'utf8');
+    const store = vm.createContext({ CONFIG_DIR: dir, PREF_FILE: path.join(dir, 'prefs.json'),
+        readFile: readFileSync, ensurePrivateDir, writeFileAtomicSync, buildTweakCSS: () => '', win: null });
+    for (const name of ['loadPrefs', 'savePrefs', 'applyTweak']) {
+        const start = main.indexOf('function ' + name + '(');
+        vm.runInContext(main.slice(start, main.indexOf('\n}', start) + 2), store);
+    }
+    const bridge = { getPrefs: async () => store.loadPrefs(), setTweak: store.applyTweak };
+    return async function restart(ready = true) {
+        const s = setup(store.loadPrefs(), ready, bridge);
+        let drm;
+        s.context.window._adamEngine = { on(name, handler) { if (name === 'drm') drm = handler; } };
+        Object.assign(s.context, { _streamingQuality: 'lossless', _engineCaps: { lossless: ready },
+            _snapshotEventId: -1, _credentialChallengeShown: false, _losslessWaitDone: true,
+            _accountSheet: () => ({ onSnapshot() {} }) });
+        const flags = source.indexOf('function _syncQualityFlags(');
+        vm.runInContext(source.slice(flags, source.indexOf('\n}', flags) + 2), s.context);
+        const boot = source.indexOf('window.adamBridge?.getPrefs().then(p =>', source.indexOf('// Push saved cache config'));
+        const auth = source.indexOf("window._adamEngine?.on('drm'", boot);
+        await vm.runInContext(source.slice(boot, auth), s.context);
+        vm.runInContext(source.slice(auth, source.indexOf('\n    });', auth) + 8), s.context);
+        return { ...s, drm, saved: store.loadPrefs };
+    };
+}
+
+test('fresh renderers restore the disabled and re-enabled Hi-Res choice from disk', async t => {
+    const restart = profile(t);
+    const first = await restart();
+    first.choose('hi-res-lossless');
+    first.toggle.click();
+    const off = await restart();
+    assert.equal(off.toggle._cb.checked, false);
+    assert.equal(off.context._streamingQuality, 'high-quality');
+    assert.equal(off.saved()['streaming-quality'], 'hi-res-lossless');
+    off.toggle.click();
+    const on = await restart();
+    assert.equal(on.toggle._cb.checked, true);
+    assert.equal(on.context.window._adamHiRes, true);
+});
+
+test('explicit AAC survives restart and enabling Lossless persists standard ALAC', async t => {
+    const restart = profile(t);
+    const first = await restart();
+    first.choose('hi-res-lossless');
+    first.choose('high-quality');
+    const aac = await restart();
+    assert.equal(aac.saved()['streaming-quality'], 'high-quality');
+    assert.equal(aac.context.window._adamLossless, false);
+    aac.toggle.click();
+    const lossless = await restart();
+    assert.equal(lossless.context.window._adamLossless, true);
+    assert.equal(lossless.context.window._adamHiRes, false);
+    assert.equal(lossless.saved()['streaming-quality'], 'lossless');
+});
+
+test('sign-out, a signed-out restart and reauthentication preserve the on-disk Hi-Res choice', async t => {
+    const restart = profile(t);
+    const signedIn = await restart();
+    signedIn.choose('hi-res-lossless');
+    signedIn.drm({ payload: { state: { session: 'expired' }, capabilities: { cbcs: false } } });
+    assert.equal(signedIn.context.window._adamLossless, false);
+    const signedOut = await restart(false);
+    assert.equal(signedOut.toggle._cb.checked, false);
+    assert.equal(signedOut.context.window._adamLossless, false);
+    signedOut.drm({ payload: { state: { session: 'valid' }, capabilities: { cbcs: true } } });
+    assert.equal(signedOut.context.window._adamHiRes, true);
+    assert.deepEqual(signedOut.writes, []);
+    assert.equal(signedOut.saved()['streaming-quality'], 'hi-res-lossless');
+    assert.equal((await restart()).toggle._cb.checked, true);
 });
