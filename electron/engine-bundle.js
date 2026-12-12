@@ -4278,14 +4278,6 @@ ${ALL_SVG} { opacity:0 !important; }
     }
   }
   var _isVideoId = (id) => _itemTypes.get(id) === "music-videos";
-  function _sessionFlatIds() {
-    return _sessionContainers.flatMap((c) => c.items);
-  }
-  function _sessionFlatIdx(ci, ii) {
-    let n = 0;
-    for (let i = 0; i < ci; i++) n += _sessionContainers[i].items.length;
-    return n + ii;
-  }
   var _vlcLyricsFreezeTimer = null;
   function _startLyricsFreeze(mkAudio) {
     if (_vlcLyricsFreezeTimer) return;
@@ -8760,30 +8752,28 @@ ${ALL_SVG} { opacity:0 !important; }
     }, 250);
   }
   async function _resumePlay(mk, saved) {
+    const containers = Array.isArray(saved.containers) ? saved.containers : [];
+    _sessionContainers = containers.map((c) => ({
+      ...c,
+      items: Array.isArray(c?.items) ? c.items.slice() : [],
+      sourceItems: Array.isArray(c?.sourceItems) ? c.sourceItems.slice() : void 0,
+      queueNeedsReset: false,
+      queueMirrored: false
+    }));
+    let ci = saved.containerIdx ?? 0;
+    if (!_sessionContainers[ci]?.items.includes(saved.adamId)) {
+      ci = _sessionContainers.findIndex((c) => c.items.includes(saved.adamId));
+    }
+    const container = _sessionContainers[ci];
+    const ids = container?.items ?? [];
+    const ii = ids[saved.itemIdx] === saved.adamId ? saved.itemIdx : ids.indexOf(saved.adamId);
+    _sessionContainerIdx = ci;
+    _sessionItemIdx = ii;
     try {
-      const containers = Array.isArray(saved.containers) ? saved.containers : [];
-      const flatIds = containers.flatMap((c) => (c.items || []).slice());
-      if (containers.length) {
-        _sessionContainers = containers.map((c) => ({ ...c, items: (c.items || []).slice(), sourceItems: c.sourceItems?.slice(), queueNeedsReset: false }));
-        _sessionContainerIdx = Math.max(0, Math.min(saved.containerIdx ?? 0, _sessionContainers.length - 1));
-        _sessionItemIdx = saved.itemIdx ?? 0;
-      }
-      if (typeof saved.shuffle === "boolean") {
-        try {
-          mk.shuffleMode = saved.shuffle ? 1 : 0;
-        } catch (_) {
-        }
-      }
-      if (Number.isFinite(saved.repeat)) {
-        try {
-          mk.repeatMode = saved.repeat;
-        } catch (_) {
-        }
-      }
-      const savedIndex = _sessionFlatIdx(_sessionContainerIdx, _sessionItemIdx);
-      const targetIdx = flatIds[savedIndex] === saved.adamId ? savedIndex : flatIds.indexOf(saved.adamId);
-      if (flatIds.length && targetIdx >= 0) {
-        await mk.setQueue({ songs: flatIds });
+      if (typeof saved.shuffle === "boolean") mk.shuffleMode = saved.shuffle ? 1 : 0;
+      if (Number.isFinite(saved.repeat)) mk.repeatMode = saved.repeat;
+      if (ii >= 0) {
+        await mk.setQueue({ songs: ids });
         if (typeof saved.shuffle === "boolean") mk.shuffleMode = saved.shuffle ? 1 : 0;
         if (typeof mk.queue?.updateItems === "function") {
           const itemsById = /* @__PURE__ */ new Map();
@@ -8792,23 +8782,41 @@ ${ALL_SVG} { opacity:0 !important; }
             if (!itemsById.has(id)) itemsById.set(id, []);
             itemsById.get(id).push(item);
           }
-          const ordered = flatIds.map((id) => itemsById.get(id)?.shift()).filter(Boolean);
-          if (ordered.length === flatIds.length) mk.queue.updateItems(ordered);
+          const ordered = ids.map((id) => itemsById.get(id)?.shift());
+          if (ordered.every(Boolean)) await mk.queue.updateItems(ordered);
         }
-        await mk.changeToMediaAtIndex(targetIdx);
-      } else {
-        await mk.setQueue({ song: saved.adamId });
-        await mk.play();
+        const liveIds = (mk.queue?.items ?? []).map(extractItemId);
+        const matches = [];
+        for (let i = 0; i < liveIds.length; i++) {
+          if (liveIds[i] === saved.adamId) matches.push(i);
+        }
+        if (matches.length && liveIds.every(Boolean)) {
+          const occurrence = ids.slice(0, ii).filter((id) => id === saved.adamId).length;
+          const liveIndex = matches[Math.min(occurrence, matches.length - 1)];
+          container.items = liveIds;
+          container.queueMirrored = true;
+          _sessionItemIdx = liveIndex;
+          await mk.changeToMediaAtIndex(liveIndex);
+          _resumeSeekWhenReady(mk, saved);
+          return;
+        }
       }
+    } catch (error) {
+      console.warn("[Adam Resume] Could not restore queue:", error?.message);
+    }
+    try {
+      const single = { items: [saved.adamId] };
+      if (ci >= 0) _sessionContainers[ci] = single;
+      else {
+        _sessionContainers.push(single);
+        _sessionContainerIdx = _sessionContainers.length - 1;
+      }
+      _sessionItemIdx = 0;
+      await mk.setQueue({ song: saved.adamId });
+      await mk.play();
       _resumeSeekWhenReady(mk, saved);
-    } catch (e) {
-      console.warn("[Adam Resume] restore failed, falling back to single track:", e?.message);
-      try {
-        await mk.setQueue({ song: saved.adamId });
-        await mk.play();
-        _resumeSeekWhenReady(mk, saved);
-      } catch (_) {
-      }
+    } catch (error) {
+      console.warn("[Adam Resume] Could not play saved track:", error?.message);
     }
   }
   async function _resumeSetup(mk) {
@@ -9945,10 +9953,9 @@ ${ALL_SVG} { opacity:0 !important; }
       _adamNavInternal = true;
       _adamPendingCI = ci;
       _adamPendingII = ii;
-      const targetFlat = _sessionFlatIdx(ci, ii);
-      _adamGotoTarget = targetFlat;
+      _adamGotoTarget = ii;
       _adamInGotoTransition = true;
-      console.log("[Adam] _adamGoto ci=", ci, "ii=", ii, "flat=", targetFlat);
+      console.log("[Adam] _adamGoto ci=", ci, "ii=", ii);
       stopVLCPoll();
       const _gotoAudio = getMKAudio();
       if (_gotoAudio && _nativeSrcSet) {
@@ -10004,13 +10011,14 @@ ${ALL_SVG} { opacity:0 !important; }
       const mkCurrentItems = mk.queue?.items ?? [];
       const mkDirectIdx = targetContainer?.queueMirrored && extractItemId(mkCurrentItems[ii]) === targetSongId ? ii : targetSongId ? mkCurrentItems.findIndex((it) => extractItemId(it) === targetSongId) : -1;
       const targetIsVideo = _isVideoId(targetSongId);
-      if (mkDirectIdx >= 0 && !targetIsVideo && !targetContainer?.queueNeedsReset) {
+      const withinContainer = _sessionContainers.length === 1 || ci === _sessionContainerIdx;
+      if (withinContainer && mkDirectIdx >= 0 && !targetIsVideo && !targetContainer?.queueNeedsReset) {
         _adamGotoTarget = mkDirectIdx;
         _adamGotoTargetId = targetSongId ?? null;
         await mk.changeToMediaAtIndex(mkDirectIdx).catch(() => {
         });
       } else {
-        const allIds = targetContainer?.playlistId ? targetContainer.queueNeedsReset ? targetContainer.sourceItems : targetContainer.items : _sessionFlatIds();
+        const allIds = (targetContainer?.queueNeedsReset ? targetContainer.sourceItems : targetContainer?.items) ?? [];
         if (!allIds.length) {
           clearTimeout(_adamAdvancingTimer);
           _clearAdvancing();
@@ -10046,7 +10054,7 @@ ${ALL_SVG} { opacity:0 !important; }
           await mk.changeToMediaAtIndex(songIdx).catch(() => {
           });
         } else {
-          const targetIdx = Math.max(0, Math.min(targetContainer?.playlistId ? ii : targetFlat, allIds.length - 1));
+          const targetIdx = Math.max(0, Math.min(ii, allIds.length - 1));
           _adamGotoTarget = targetIdx;
           _adamGotoTargetId = targetSongId ?? null;
           const sqDesc = targetSongId ? { songs: allIds, startWith: { id: targetSongId } } : { songs: allIds };

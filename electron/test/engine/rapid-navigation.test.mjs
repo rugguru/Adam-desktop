@@ -70,7 +70,6 @@ test('a suspended queue rebuild cannot issue an old Play after external navigati
     const context = vm.createContext({
         _adamAdvancing: false, _adamNavRevision: 0, _adamQueuedGoto: null,
         _sessionContainers: [{ items: ['old-track'] }],
-        _sessionFlatIdx: () => 0, _sessionFlatIds: () => ['old-track'],
         _extractItemId: item => item?.id, _isVideoId: () => false,
         performance, console, stopVLCPoll() {}, getMKAudio: () => null,
         _nativeSrcSet: null, setTimeout: () => 1,
@@ -95,7 +94,7 @@ test('navigation does not advertise a track before its decoder is ready', async 
     const context = vm.createContext({
         _adamAdvancing: false, _adamNavRevision: 0, _adamQueuedGoto: null,
         _sessionContainers: [{ items: ['unplayable-track'] }],
-        _sessionFlatIdx: () => 0, _extractItemId: item => item?.id, _isVideoId: () => false,
+        _extractItemId: item => item?.id, _isVideoId: () => false,
         performance, console, stopVLCPoll() {}, getMKAudio: () => null,
         _nativeSrcSet: null, setTimeout: () => 1,
         sendMprisMetadata: item => metadata.push(item.id),

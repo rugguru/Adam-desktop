@@ -146,7 +146,7 @@ test('new playlist loading is latest-request-wins and replaces previous contexts
     assert.equal(context._sessionContainers[0].playlistId, 'p.new', 'an incomplete mapping must not replace the previous queue with a partial playlist');
 });
 
-test('resume restores the saved edited order and the selected duplicate occurrence', async () => {
+function resumeContext() {
     const context = vm.createContext({
         console, _sessionContainers: [], _sessionContainerIdx: 0, _sessionItemIdx: 0,
         _extractItemId: extractItemId, _resumeSeekWhenReady() {},
@@ -154,8 +154,12 @@ test('resume restores the saved edited order and the selected duplicate occurren
     });
     const start = source.indexOf('async function _resumePlay(');
     const resume = source.slice(start, source.indexOf('\n}\n', start) + 2);
-    const flat = source.indexOf('function _sessionFlatIdx(');
-    vm.runInContext(source.slice(flat, source.indexOf('\n}\n', flat) + 2) + resume, context);
+    vm.runInContext(resume, context);
+    return context;
+}
+
+test('resume restores the saved edited order and the selected duplicate occurrence', async () => {
+    const context = resumeContext();
     const saved = { containers: [{ items: ['a', 'b', 'x', 'b', 'c'] }], containerIdx: 0, itemIdx: 3, adamId: 'b', shuffle: true };
     let selected;
     const mk = {
@@ -221,7 +225,7 @@ test('controlled navigation selects the correct duplicate slot in a mirrored que
         console: { log() {} }, performance, setTimeout: () => 1,
         _adamAdvancing: false, _adamNavRevision: 0, _adamReadyRevision: 1,
         _sessionContainers: [{ items: ['a', 'a', 'b'], queueMirrored: true }],
-        _sessionFlatIdx: (_ci, ii) => ii, _extractItemId: extractItemId, _isVideoId: () => false,
+        _extractItemId: extractItemId, _isVideoId: () => false,
         stopVLCPoll() {}, getMKAudio: () => null, _updateTransportButtons() {}, _scheduleOwnedQueueSync() {},
         _clearAdvancing() {}, document: { querySelector: () => null },
         mk: { queue: { items: [{ id: 'a' }, { id: 'a' }, { id: 'b' }] },
@@ -244,7 +248,7 @@ test('a new library context rebuilds its own queue even when its first song is i
     const context = vm.createContext({
         mk, console: { log() {} }, performance, setTimeout: () => 1,
         _adamAdvancing: false, _adamNavRevision: 0, _adamReadyRevision: 1,
-        _sessionContainers: [container], _sessionFlatIdx: (_ci, ii) => ii,
+        _sessionContainers: [container],
         _extractItemId: extractItemId, _isVideoId: () => false,
         stopVLCPoll() {}, getMKAudio: () => null, _updateTransportButtons() {}, _scheduleOwnedQueueSync() {},
         _clearAdvancing() {}, document: { querySelector: () => null },
@@ -278,7 +282,7 @@ test('a failed queue replacement releases navigation and cannot play the previou
         console: { log() {}, warn() {} }, performance, setTimeout: () => 1,
         _adamAdvancing: false, _adamNavRevision: 0,
         _sessionContainers: [{ playlistId: 'p.new', items: ['new'], sourceItems: ['new'], queueNeedsReset: true }],
-        _sessionFlatIdx: () => 0, _extractItemId: extractItemId, _isVideoId: () => false,
+        _extractItemId: extractItemId, _isVideoId: () => false,
         stopVLCPoll() {}, getMKAudio: () => null,
         _cancelNavigation() { context._adamAdvancing = false; calls.push('cancel'); },
         _adamToast: message => calls.push(message), _t: key => key,
@@ -290,4 +294,88 @@ test('a failed queue replacement releases navigation and cannot play the previou
     await context._adamGoto(0, 0);
     assert.equal(context._adamAdvancing, false);
     assert.deepEqual(calls, ['cancel', 'playback.error']);
+});
+
+
+test('crossing between containers with a shared song rebuilds only the selected list', async () => {
+    const s = setup(['shared', 'old']);
+    const containers = [{ items: ['shared', 'old'] }, { items: ['shared', 'new'] }];
+    const calls = [];
+    Object.assign(s.context, {
+        _sessionContainers: containers, performance, setTimeout: () => 1,
+        _adamNavRevision: 0, _adamReadyRevision: 1, _isVideoId: () => false,
+        stopVLCPoll() {}, getMKAudio: () => null, _clearAdvancing() {},
+        document: { querySelector: () => null },
+    });
+    Object.assign(s.mk, {
+        async setQueue(desc) {
+            calls.push(plain(desc.songs));
+            this.queue.items = desc.songs.map(id => ({ id }));
+        },
+        async changeToMediaAtIndex(index) { calls.push(index); },
+        async play() {},
+    });
+    vm.runInContext(body('_adamGoto', true), s.context);
+    await s.context._adamGoto(1, 0);
+    assert.deepEqual(calls, [['shared', 'new']]);
+    Object.assign(s.context, { _sessionContainerIdx: 1, _sessionItemIdx: 0,
+        _adamGotoTarget: null, _adamNavInternal: false, _adamAdvancing: false,
+        _adamPendingCI: -1, _adamInGotoTransition: false });
+    s.change(['shared', 'inserted', 'new']);
+    await tick();
+    assert.deepEqual(containers.map(c => plain(c.items)), [['shared', 'old'], ['shared', 'inserted', 'new']]);
+    s.context._adamGoto = async (...target) => s.targets.push(target);
+    await s.context._adamPrev();
+    await s.context._adamNext(true);
+    assert.deepEqual(s.targets, [[0, 1], [1, 1]]);
+});
+
+for (const [scenario, nativeIds, expectedIndex] of [
+    ['shuffled with no updateItems', ['b', 'b', 'a', 'c'], 1],
+    ['deduplicated', ['c', 'a', 'b'], 2],
+    ['target absent', ['a', 'c'], -1],
+]) {
+    test('resume with ' + scenario + ' selects the saved song', async () => {
+        const context = resumeContext();
+        const saved = { containers: [{ items: ['old', 'b'] }, { items: ['a', 'b', 'c', 'b'] }],
+            containerIdx: 1, itemIdx: 3, adamId: 'b', shuffle: true };
+        const commands = [];
+        const mk = { queue: { items: [] },
+            async setQueue(desc) {
+                commands.push(plain(desc));
+                this.queue.items = (desc.song ? [desc.song] : nativeIds).map(id => ({ id }));
+            },
+            async changeToMediaAtIndex(i) { commands.push([i, this.queue.items[i]?.id]); },
+            async play() { commands.push('play'); },
+        };
+        if (scenario === 'deduplicated') mk.queue.updateItems = () => assert.fail('incomplete queue');
+        await context._resumePlay(mk, saved);
+        assert.deepEqual(commands[0], { songs: ['a', 'b', 'c', 'b'] });
+        assert.deepEqual(commands.slice(1), expectedIndex < 0 ? [{ song: 'b' }, 'play'] : [[expectedIndex, 'b']]);
+        assert.deepEqual(plain(context._sessionContainers[0].items), ['old', 'b']);
+        const current = context._sessionContainers[context._sessionContainerIdx];
+        assert.equal(current.items[context._sessionItemIdx], 'b');
+        assert.deepEqual(plain(current.items), expectedIndex < 0 ? ['b'] : nativeIds);
+    });
+}
+
+test('station refill and appended autoplay items remain reachable after a queue edit', async () => {
+    const s = setup(['playing']);
+    let refills = 0;
+    s.context._mkOrigSkipToNext = () => { refills++; };
+    s.mk.queue.playbackMode = 1;
+    await s.context._adamNext();
+    assert.equal(refills, 1);
+    assert.deepEqual(s.targets, []);
+    s.change(['playing', 'station']);
+    await s.context._adamNext();
+    assert.deepEqual(s.targets, [[0, 1]]);
+    s.mk.queue.playbackMode = 0;
+    s.mk.autoplayEnabled = true;
+    s.context._sessionItemIdx = 1;
+    s.mk.nowPlayingItem = { id: 'station' };
+    s.change(['playing', 'station', 'autoplay'], 1);
+    await s.context._adamNext();
+    assert.deepEqual(s.targets, [[0, 1], [0, 2]]);
+    assert.equal(refills, 1);
 });
