@@ -8975,20 +8975,33 @@ ${ALL_SVG} { opacity:0 !important; }
       if (!audio) return false;
       const Ctx = window.AudioContext || window.webkitAudioContext;
       _audioCtx = new Ctx();
-      _audioSrc = _audioCtx.createMediaElementSource(audio);
       _audioAnalyser = _audioCtx.createAnalyser();
       _audioAnalyser.fftSize = 1024;
       _audioGain = _audioCtx.createGain();
       _audioFadeGain = _audioCtx.createGain();
-      _audioSrc.connect(_audioAnalyser);
       _audioAnalyser.connect(_audioGain);
       _audioGain.connect(_audioFadeGain);
       _audioFadeGain.connect(_audioCtx.destination);
+      _audioSrc = _audioCtx.createMediaElementSource(audio);
+      _audioSrc.connect(_audioAnalyser);
       return true;
     } catch (e) {
       console.warn("[Adam Audio] WebAudio graph unavailable:", e?.message);
       _audioGraphFailed = true;
-      _audioCtx = _audioSrc = _audioGain = _audioFadeGain = _audioAnalyser = null;
+      _audioGain = _audioFadeGain = _audioAnalyser = null;
+      if (_audioSrc) {
+        try {
+          _audioSrc.connect(_audioCtx.destination);
+          if (_audioCtx.state === "suspended") _audioCtx.resume().catch(() => {
+          });
+        } catch (error) {
+          console.warn("[Adam Audio] Direct output unavailable:", error?.message);
+        }
+      } else if (_audioCtx) {
+        _audioCtx.close().catch(() => {
+        });
+        _audioCtx = null;
+      }
       return false;
     }
   }

@@ -11,7 +11,7 @@ function body(name) {
     return source.slice(start, end);
 }
 
-function setup() {
+function setup(failure) {
     const timers = new Map(), nodes = [];
     let nextTimer = 0, volumeWrites = 0, volume = 0.25;
     const audio = {
@@ -24,12 +24,28 @@ function setup() {
         nodes.push(result);
         return result;
     };
+    let ctx, source;
     class AudioContext {
-        state = 'running';
+        constructor() { ctx = this; }
+        state = failure ? 'suspended' : 'running';
         destination = {};
-        createMediaElementSource() { return node(); }
-        createAnalyser() { return node(); }
+        createMediaElementSource() {
+            assert.equal(source, undefined, 'a media element can be captured only once');
+            source = node();
+            if (failure === 'connect source') {
+                source.connect = target => {
+                    if (target !== this.destination) throw new Error(failure);
+                    source.outputs.push(target);
+                };
+            }
+            return source;
+        }
+        createAnalyser() {
+            if (failure === 'create analyser') throw new Error(failure);
+            return node();
+        }
         createGain() { return node(); }
+        close() { this.state = 'closed'; return Promise.resolve(); }
         resume() { this.state = 'running'; return Promise.resolve(); }
     }
     const context = vm.createContext({
@@ -60,7 +76,7 @@ function setup() {
             for (const callback of [...timers.values()]) callback();
         }
     }
-    return { context, audio, nodes, timers, finish, writes: () => volumeWrites };
+    return { context, audio, nodes, timers, finish, ctx: () => ctx, source: () => source, writes: () => volumeWrites };
 }
 
 test('crossfade keeps the chosen volume and mute through consecutive track transitions', () => {
@@ -94,8 +110,9 @@ test('manual volume changes, Sound Check and gapless transitions remain independ
     s.context.gapless();
     assert.equal(s.audio.volume, 0.18);
     assert.equal(s.context.gain(), 1);
-    assert.equal(s.nodes[2].gain.value, 0.5);
-    assert.equal(s.nodes[2].outputs[0], s.nodes[3]);
+    const loudness = s.source().outputs[0].outputs[0];
+    assert.equal(loudness.gain.value, 0.5);
+    assert.equal(loudness.outputs[0].outputs[0], s.ctx().destination);
     s.context.fadeOut();
     s.context.disable();
     assert.equal(s.timers.size, 0);
@@ -110,5 +127,25 @@ test('an unavailable Web Audio graph leaves the media element volume audible', (
     s.context.fadeOut();
     assert.equal(s.writes(), 0);
     assert.equal(s.audio.volume, 0.25);
+    assert.equal(s.timers.size, 0);
+});
+
+
+test('failed setup before capture leaves native playback available', () => {
+    const s = setup('create analyser');
+    s.context.fadeIn();
+    assert.equal(s.source(), undefined);
+    assert.equal(s.ctx().state, 'closed');
+    assert.equal(s.timers.size, 0);
+});
+
+test('a captured element keeps one audible output if the effects connection fails', () => {
+    const s = setup('connect source');
+    s.context.fadeIn();
+    s.context.fadeOut();
+    assert.deepEqual(s.source().outputs, [s.ctx().destination]);
+    assert.equal(s.ctx().state, 'running');
+    assert.equal(s.audio.volume, 0.25);
+    assert.equal(s.writes(), 0);
     assert.equal(s.timers.size, 0);
 });
