@@ -13,6 +13,7 @@ publish = false
 adam-export = { path = "../crates/export" }
 adam-appdir = { path = "../crates/appdir" }
 adam-localtime = { path = "../crates/localtime" }
+adam-localmedia = { path = "../crates/localmedia" }
 adam-ampapi = { path = "../crates/ampapi" }
 adam-core = { path = "../crates/core" }
 adam-http = { path = "../crates/http" }
