@@ -11722,10 +11722,8 @@ ${ALL_SVG} { opacity:0 !important; }
       const request = ++_libraryPlaylistRequest;
       const result = await _prewarmLibraryPlaylist(playlistId);
       if (request !== _libraryPlaylistRequest) return;
-      const sourceItems = (result?.tracks || []).map((track) => String(track.cid || ""));
-      if (!sourceItems.length || sourceItems.some((id) => !/^\d{6,}$/.test(id))) {
-        throw new Error("The playlist catalog mapping is incomplete");
-      }
+      const sourceItems = (result?.tracks || []).map((track) => String(track.cid || "")).filter((id) => /^\d{6,}$/.test(id));
+      if (!sourceItems.length) throw new Error("The playlist has no playable catalog tracks");
       _closeCDNGate(mk);
       const container = {
         playlistId,

@@ -140,10 +140,15 @@ test('new playlist loading is latest-request-wins and replaces previous contexts
     assert.deepEqual(plain(context._sessionContainers[0].sourceItems), ['1000001', '1000002']);
     assert.equal(targets.length, 1);
     assert.deepEqual(modes, [true]);
-    const incomplete = context._startLibraryPlaylist('p.partial', false);
-    pending.get('p.partial')({ tracks: [{ cid: '1000001' }, { cid: '' }] });
-    await assert.rejects(incomplete, /incomplete/);
-    assert.equal(context._sessionContainers[0].playlistId, 'p.new', 'an incomplete mapping must not replace the previous queue with a partial playlist');
+    // A song with no catalog id (an upload, an unmatched track) is left out; the rest of the playlist plays.
+    const partial = context._startLibraryPlaylist('p.partial', false);
+    pending.get('p.partial')({ tracks: [{ cid: '1000001' }, { cid: '' }, {}, { cid: '1000003' }] });
+    await partial;
+    assert.deepEqual(plain(context._sessionContainers[0].items), ['1000001', '1000003']);
+    const nothing = context._startLibraryPlaylist('p.uploads', false);
+    pending.get('p.uploads')({ tracks: [{ cid: '' }, {}] });
+    await assert.rejects(nothing, /no playable catalog tracks/);
+    assert.equal(context._sessionContainers[0].playlistId, 'p.partial', 'a playlist with nothing playable must not replace the queue');
 });
 
 function resumeContext() {

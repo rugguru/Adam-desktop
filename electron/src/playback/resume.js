@@ -174,6 +174,8 @@ async function _resumePlay(mk, saved) {
         if (ii >= 0) {
             await mk.setQueue({ songs: ids });
             if (typeof saved.shuffle === 'boolean') mk.shuffleMode = saved.shuffle ? 1 : 0;
+            // Without updateItems (or if MusicKit ignores it) a shuffled queue keeps MusicKit's fresh order: only the
+            // saved song and occurrence are restored. That is the intended fallback.
             if (typeof mk.queue?.updateItems === 'function') {
                 const itemsById = new Map();
                 for (const item of mk.queue.items) {
