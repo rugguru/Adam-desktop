@@ -20,7 +20,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -68,16 +67,25 @@ type AccountTokenSource interface {
 	// GetMusicToken returns (devToken, musicToken) from the Android DRM session.
 	// Called once per subDownload attempt; errors fall back to web MusicKit tokens.
 	GetMusicToken(ctx context.Context) (devToken, musicToken string, err error)
+}
 
-	// GetProgressiveMVURL fetches a progressive video URL and associated
-	// downloadKey (base64 FairPlay token; empty if not available) for the given
-	// adamID. The in-process wrapper has no such call any more (the standalone wrapper's TCP
-	// services were removed), so the native backend answers with an error.
-	GetProgressiveMVURL(ctx context.Context, adamID uint64) (url string, downloadKey string, err error)
+// HLSURLSource is the optional part of an AccountTokenSource that can ask the device library for a track's HLS master
+// playlist. For hi-res lossless tracks that playlist can list renditions above 48 kHz which the catalog master leaves
+// out. A source that does not implement it is simply not asked.
+type HLSURLSource interface {
+	GetHLSURL(ctx context.Context, adamID uint64) (string, error)
+}
 
-	// DecryptItunSamples decrypts itun-encrypted samples. Requires a prior GetProgressiveMVURL call
-	// for the same adamID to initialize the decryptor. The native backend does not support it.
-	DecryptItunSamples(ctx context.Context, adamID uint64, samples [][]byte) ([][]byte, error)
+// Option adjusts a provider built by NewProviderWithCBCS.
+type Option func(*appleMusicProvider)
+
+// WithALACMax bounds the sample rate of the ALAC rendition chosen (the alac-max setting); 0 means no bound.
+func WithALACMax(rate int) Option { return func(p *appleMusicProvider) { p.alacMax = rate } }
+
+// WithDeviceHLS turns the device playlist lookup for hi-res lossless tracks on or off (get-m3u8-from-device). With
+// allTracks it is tried for every lossless track, not only those carrying the hi-res-lossless trait (get-m3u8-mode all).
+func WithDeviceHLS(on, allTracks bool) Option {
+	return func(p *appleMusicProvider) { p.deviceHLS, p.deviceHLSAll = on, allTracks }
 }
 
 // NewProviderWithCBCS returns a media.Provider backed by Apple Music with
@@ -90,14 +98,26 @@ type AccountTokenSource interface {
 // acct is optional; when non-nil, subDownload requests use iTunes-style tokens
 // from the DRM backend instead of web MusicKit tokens — fixing auth on
 // play.music.apple.com/subDownload.
-func NewProviderWithCBCS(dialer fairplay.CBCSDialer, acct AccountTokenSource) media.Provider {
-	return &appleMusicProvider{lp: fairplay.New(), cbcsDialer: dialer, acct: acct}
+func NewProviderWithCBCS(dialer fairplay.CBCSDialer, acct AccountTokenSource, opts ...Option) media.Provider {
+	p := &appleMusicProvider{lp: fairplay.New(), cbcsDialer: dialer, acct: acct}
+	for _, o := range opts {
+		o(p)
+	}
+	return p
 }
 
 type appleMusicProvider struct {
 	lp         fairplay.LicenseProvider
 	cbcsDialer fairplay.CBCSDialer // nil = CBCS disabled
 	acct       AccountTokenSource  // nil = use web MusicKit tokens for subDownload
+
+	alacMax      int  // highest ALAC sample rate to choose; 0 = no bound
+	deviceHLS    bool // ask the device library for the master playlist of hi-res lossless tracks
+	deviceHLSAll bool // ... of every lossless track
+
+	spatial SpatialRenderer // nil = Atmos stays EC-3
+
+	openMaster func(context.Context, string) (*hls.Master, error) // hls.OpenMaster; replaced in tests
 }
 
 func (p *appleMusicProvider) Open(ctx context.Context, req media.OpenRequest) (*media.Session, error) {
@@ -167,7 +187,8 @@ func (p *appleMusicProvider) openSong(ctx context.Context, req media.OpenRequest
 		}
 		if codec == pipeline.CodecALAC {
 			// The playlist states each rendition's real format; report that, not a guess from the catalog traits.
-			v, ok := master.SelectALAC(req.HiRes)
+			master = p.deviceMaster(ctx, master, req, traits["hi-res-lossless"])
+			v, ok := master.SelectALACMax(req.HiRes, p.alacMax)
 			if !ok {
 				return nil, fmt.Errorf("no HLS variant matching codec %q", hlsFilter)
 			}
@@ -197,6 +218,31 @@ func (p *appleMusicProvider) openSong(ctx context.Context, req media.OpenRequest
 	}
 
 	br, ch, mimeType := audioFormatFields(codec, sr)
+	trackCodec, spatialLabel := codec, ""
+	if codec == pipeline.CodecAtmos && p.spatial != nil {
+		// An Atmos track is rendered when a renderer exists: Cavern gives lossless PCM (a streaming WAV), FFmpeg gives AAC,
+		// which the AAC path then plays as any other. With neither it stays EC-3.
+		if kind, ok := p.spatial.Kind(); ok {
+			renderer, inner := p.spatial, trackOpen
+			spatialLabel, ch = kind.Label, kind.Channels
+			if kind.Lossy {
+				trackCodec, br, _, mimeType = pipeline.CodecAAC, 256_000, 0, `audio/mp4; codecs="mp4a.40.2"`
+			} else {
+				br, mimeType, bd = 48000*ch*32, "audio/wav", 32
+			}
+			trackOpen = func(ctx context.Context) (*pipeline.Stream, error) {
+				st, err := inner(ctx)
+				if err != nil {
+					return nil, err
+				}
+				st.Source = renderer.Wrap(kind, st.Source)
+				if kind.Lossy {
+					st.Codec = pipeline.CodecAAC
+				}
+				return st, nil
+			}
+		}
+	}
 	return &media.Session{
 		Kind: "song",
 		Metadata: media.Metadata{
@@ -209,7 +255,8 @@ func (p *appleMusicProvider) openSong(ctx context.Context, req media.OpenRequest
 		},
 		Tracks: []media.Track{{
 			Kind:          pipeline.KindAudio,
-			Codec:         codec,
+			Codec:         trackCodec,
+			SpatialAudio:  spatialLabel,
 			SampleRate:    sr,
 			BitDepth:      bd,
 			BitRate:       br,
@@ -339,28 +386,7 @@ func (p *appleMusicProvider) openMV(ctx context.Context, req media.OpenRequest) 
 		},
 	}
 
-	// Try to obtain the progressive CDN URL and downloadKey from the DRM backend (the native
-	// backend does not provide them). The downloadKey is sent as an HTTP cookie to the
-	// CDN (Android pattern) — the CDN authorises server-side decryption.
-	// Non-fatal: HLS CBCS path is always the primary; this is an optimisation.
-	// Opt-in (ADAM_MV_PROGRESSIVE=1): the request costs seconds on every open, and nothing
-	// consumes the result unless the native <video> backend is in use.
-	if p.acct != nil && os.Getenv("ADAM_MV_PROGRESSIVE") == "1" {
-		if adamID, parseErr := strconv.ParseUint(req.AssetID, 10, 64); parseErr == nil {
-			progCtx, progCancel := context.WithTimeout(ctx, 5*time.Second)
-			pURL, pKey, pErr := p.acct.GetProgressiveMVURL(progCtx, adamID)
-			progCancel()
-			if pErr == nil && pURL != "" {
-				sess.MVProgressiveURL = pURL
-				sess.MVDownloadKey = pKey
-				log.Printf("[mv] progressive URL obtained for adamID=%s keyLen=%d", req.AssetID, len(pKey))
-			} else if pErr != nil {
-				log.Printf("[mv] GetProgressiveMVURL adamID=%s: %v (non-fatal)", req.AssetID, pErr)
-			}
-		}
-	}
-
-	log.Printf("[mv] openMV %s: returning sess with %d tracks mvProgressiveURL=%v", req.AssetID, len(sess.Tracks), sess.MVProgressiveURL != "")
+	log.Printf("[mv] openMV %s: returning sess with %d tracks", req.AssetID, len(sess.Tracks))
 	return sess, nil
 }
 
@@ -399,7 +425,7 @@ func makeSeekableTrackOpenerWithAuth(
 	auth bool,
 ) func(context.Context) (*pipeline.Stream, error) {
 	return func(ctx context.Context) (*pipeline.Stream, error) {
-		vlog.Printf("[apple] %s: opening media playlist url=%s auth=%v", kind, playlistURL, auth)
+		vlog.Printf("[apple] %s: opening media playlist url=%s auth=%v", kind, safehttp.RedactURL(playlistURL), auth)
 		var med *hls.Media
 		var err error
 		if auth {
@@ -417,7 +443,7 @@ func makeSeekableTrackOpenerWithAuth(
 			log.Printf("[apple] %s %s: enc=nil → passthrough (no content-level encryption detected)", kind, safehttp.RedactURL(playlistURL))
 			dec = fairplay.PassthroughDecryptor()
 		} else {
-			vlog.Printf("[apple] %s %s: enc detected prefix=%q → acquiring licence", kind, playlistURL, med.Encryption.URIPrefix)
+			vlog.Printf("[apple] %s %s: enc detected prefix=%q → acquiring licence", kind, safehttp.RedactURL(playlistURL), med.Encryption.URIPrefix)
 			dec, err = lp.Open(ctx, fairplay.LicenseRequest{
 				AssetID:        assetID,
 				KIDBase64:      med.Encryption.KIDBase64,
@@ -742,4 +768,35 @@ func traitSet(traits []string) map[string]bool {
 func fmtArtwork(template string, size int) string {
 	s := strconv.Itoa(size)
 	return strings.ReplaceAll(strings.ReplaceAll(template, "{w}", s), "{h}", s)
+}
+
+// deviceMaster returns the master playlist to choose the ALAC rendition from. It is the catalog master unless the user
+// wants hi-res, the track is hi-res lossless (or the lookup is on for every track), the catalog master lists nothing
+// above 48 kHz, and the device library answers with a playlist that does: Apple's own client reads that playlist, and
+// the catalog one can lack the top tier. Any failure keeps the catalog master, so a lookup never blocks playback.
+func (p *appleMusicProvider) deviceMaster(ctx context.Context, catalog *hls.Master, req media.OpenRequest, hiResTrait bool) *hls.Master {
+	src, ok := p.acct.(HLSURLSource)
+	if !ok || !p.deviceHLS || !req.HiRes || !(hiResTrait || p.deviceHLSAll) || catalog.HasHiResALAC() {
+		return catalog
+	}
+	id, err := strconv.ParseUint(req.AssetID, 10, 64)
+	if err != nil {
+		return catalog
+	}
+	u, err := src.GetHLSURL(ctx, id)
+	if err != nil || !strings.Contains(u, ".m3u8") {
+		vlog.Printf("device HLS for %s: not used (%v)", req.AssetID, err)
+		return catalog
+	}
+	open := p.openMaster
+	if open == nil {
+		open = hls.OpenMaster
+	}
+	dev, err := open(ctx, u)
+	if err != nil || !dev.HasHiResALAC() {
+		vlog.Printf("device HLS for %s: no rendition above 48 kHz (%v)", req.AssetID, err)
+		return catalog
+	}
+	vlog.Printf("device HLS for %s: using the device playlist (catalog lists nothing above 48 kHz)", req.AssetID)
+	return dev
 }

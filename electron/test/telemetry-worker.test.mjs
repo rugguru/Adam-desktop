@@ -23,11 +23,18 @@ function fakeEnv(vars = {}) {
         if (/^SELECT last_seen, payload FROM devices/.test(sql)) { const d = devices.get(args[0]); return { first: d ? { last_seen: d.last_seen, payload: d.payload } : null }; }
         if (/^SELECT 1 AS x FROM users WHERE user_id/.test(sql)) return { first: users.has(args[0]) ? { x: 1 } : null };
         if (/^SELECT new_devices FROM daily_counts/.test(sql)) return { first: daily.has(args[0]) ? { new_devices: daily.get(args[0]) } : null };
+        if (/^INSERT INTO daily_counts.*WHERE new_devices < \?2 RETURNING/.test(sql)) {
+            const n = daily.get(args[0]) ?? 0;
+            if (n && n >= args[1]) return { first: null };
+            daily.set(args[0], n + 1);
+            return { first: { new_devices: n + 1 } };
+        }
         if (/^SELECT COUNT\(\*\) AS n FROM devices/.test(sql)) return { first: { n: parsed().filter((d) => d.last_seen >= args[0]).length } };
         if (/^SELECT COUNT\(\*\) AS n FROM users/.test(sql)) return { first: { n: users.size } };
         if (/FROM daily_counts WHERE day >=/.test(sql)) return { all: [...daily].filter(([day]) => day >= args[0]).map(([day, n]) => ({ day, n })).sort((a, b) => a.day.localeCompare(b.day)) };
         if (/date\(last_seen/.test(sql)) return { all: group(parsed().filter((d) => d.last_seen >= args[0]), (d) => new Date(d.last_seen * 1000).toISOString().slice(0, 10)).map((r) => ({ day: r.k, n: r.n })) };
         if (/GROUP BY payload/.test(sql)) return { all: group(parsed(), (d) => d.payload).slice(0, 5).map((r) => ({ payload: r.k, n: r.n })) };
+        if (/\$\.app\.client/.test(sql)) return { all: group(parsed(), (d) => d.p.app?.client ?? (d.p.runtime?.electron ? 'electron' : 'unknown')) };
         if (/COALESCE\(json_extract\(payload, '\$\.level'\)/.test(sql)) return { all: group(parsed(), (d) => d.p.level ?? 'standard') };
         if (/json_extract\(payload, \?1\)/.test(sql)) {
             const path = args[0].slice(2).split('.');
@@ -44,8 +51,7 @@ function fakeEnv(vars = {}) {
             batches++;
             for (const { sql, args } of list) {
                 log.push({ sql, args });
-                if (/^INSERT INTO daily_counts/.test(sql)) daily.set(args[0], (daily.get(args[0]) ?? 0) + 1);
-                else if (/^INSERT INTO devices/.test(sql)) devices.set(args[0], { first_seen: devices.get(args[0])?.first_seen ?? args[1], last_seen: args[1], payload: args[2] });
+                if (/^INSERT INTO devices/.test(sql)) devices.set(args[0], { first_seen: devices.get(args[0])?.first_seen ?? args[1], last_seen: args[1], payload: args[2] });
                 else if (/^INSERT INTO users/.test(sql)) users.set(args[0], args[1]);
                 else if (/^DELETE FROM users/.test(sql)) users.delete(args[0]);
                 else if (/^DELETE FROM devices/.test(sql)) { if (![...users.values()].includes(args[0])) devices.delete(args[0]); }
@@ -465,4 +471,17 @@ test('IPv6 addresses share one rate-limit key per /64', async () => {
     assert.equal(keys[0], keys[1]);
     assert.equal(keys[0], '2001:db8:1:2');
     assert.equal(keys[2], '203.0.113.9');
+});
+
+test('stats tell the native app from the Electron one', async () => {
+    const { env, devices } = fakeEnv();
+    const native = full({ deviceId: hex('c'), app: { version: '0.1.0', channel: 'nightly', client: 'native' }, runtime: undefined });
+    for (const body of [full(), native]) {
+        const { challenge, bits } = await (await get(env, '/v1/challenge')).json();
+        const counter = await solvePow(challenge, bits, body.deviceId);
+        assert.equal((await post(env, '/v1/ping', { ...body, pow: { challenge, counter } })).status, 200);
+    }
+    assert.equal(devices.size, 2);
+    const stats = await (await get(env, '/v1/stats', { authorization: 'Bearer key' })).json();
+    assert.deepEqual(stats.byClient.map((r) => r.k).sort(), ['electron', 'native']);
 });

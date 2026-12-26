@@ -54,8 +54,10 @@ import (
 	"time"
 
 	"engine/core/apple"
+	"engine/core/autoeq"
 	"engine/core/diskcache"
 	"engine/core/drm"
+	"engine/core/eqplay"
 	"engine/core/export"
 	"engine/core/fairplay"
 	"engine/core/library"
@@ -97,12 +99,9 @@ func (a *drmAccountAdapter) GetMusicToken(ctx context.Context) (devToken, musicT
 	return info.DevToken, info.MusicToken, err
 }
 
-func (a *drmAccountAdapter) GetProgressiveMVURL(ctx context.Context, adamID uint64) (string, string, error) {
-	return a.dm.GetProgressiveMVURL(ctx, adamID)
-}
-
-func (a *drmAccountAdapter) DecryptItunSamples(ctx context.Context, adamID uint64, samples [][]byte) ([][]byte, error) {
-	return a.dm.DecryptItunSamples(ctx, adamID, samples)
+// GetHLSURL returns the HLS master playlist URL the device library gets for the asset (apple.HLSURLSource).
+func (a *drmAccountAdapter) GetHLSURL(ctx context.Context, adamID uint64) (string, error) {
+	return a.dm.GetM3U8(ctx, adamID)
 }
 
 // ── Request / response types ──────────────────────────────────────────────────
@@ -471,8 +470,7 @@ func (cb *circuitBreaker) State() string {
 type APIServer struct {
 	// Per-instance playback bookkeeping. These used to be package-level maps, which made two
 	// servers in one process share state; they belong to the server that owns the sessions.
-	vsegStates  sync.Map // sessionID → *vsegState: segmented-video producers
-	mvEphemeral sync.Map // assetID → struct{}: mv-dl files written under "caching disabled", deleted on session release
+	vsegStates sync.Map // sessionID → *vsegState: segmented-video producers
 
 	srv         *http.Server
 	tlsSrv      *http.Server // HTTPS listener on port+1 for <video src> byte-range seeking
@@ -488,15 +486,16 @@ type APIServer struct {
 	eagerStart  bool   // launch the drm binary at Start() when a session exists
 	sessionDir  string // session/credential directory guarded by sessionLock
 	sessionLock *drm.SessionLock
-	backendName string              // configured backend name ("adamplay")
-	scheduler   *prefetch.Scheduler // background cache-warming scheduler
-	diskCache   *diskcache.Cache    // per-track decrypted audio disk cache
-	alac        *alacGate           // parks background ALAC downloads while the player's track starts
-	libStore    *library.Store      // local library metadata cache (songs, playlists)
-	vlcPlayer   *vlc.Player         // nil when libvlc is not available
-	vlcGate     vlcGate             // session that currently owns vlcPlayer
-	identity    identityAPI         // device identity store and the token its changes need
-	vlcLoads    loadOrder           // keeps /vlc/load requests in arrival order
+	backendName string                        // configured backend name ("adamplay")
+	scheduler   *prefetch.Scheduler           // background cache-warming scheduler
+	diskCache   *diskcache.Cache              // per-track decrypted audio disk cache
+	alac        *alacGate                     // parks background ALAC downloads while the player's track starts
+	libStore    *library.Store                // local library metadata cache (songs, playlists)
+	vlcPlayer   *vlc.Player                   // nil when libvlc is not available
+	vlcGate     vlcGate                       // session that currently owns vlcPlayer
+	vlcExact    atomic.Pointer[eqplay.Source] // the track playing through the exact EQ, if any
+	identity    identityAPI                   // device identity store and the token its changes need
+	vlcLoads    loadOrder                     // keeps /vlc/load requests in arrival order
 
 	tokenMu     sync.RWMutex
 	cachedToken string // bearer token cached from the most recent browser request
@@ -645,7 +644,10 @@ func NewAPIServer(port int, cfg ServerConfig) *APIServer {
 		cbcsDialer = s.dm
 		acctSource = &drmAccountAdapter{dm: s.dm, getMUT: s.musicUserToken}
 	}
-	s.pm = playback.NewWithProvider(apple.NewProviderWithCBCS(cbcsDialer, acctSource))
+	s.pm = playback.NewWithProvider(apple.NewProviderWithCBCS(cbcsDialer, acctSource,
+		apple.WithALACMax(Config.AlacMax),
+		apple.WithDeviceHLS(Config.GetM3u8FromDevice, Config.GetM3u8Mode == "all"),
+		apple.WithSpatial(spatialRenderer{})))
 	s.installReleaseHook()
 
 	// Prefetch scheduler — credentials are resolved lazily at Submit time
@@ -730,6 +732,7 @@ func NewAPIServer(port int, cfg ServerConfig) *APIServer {
 	// The VLC handlers read s.vlcPlayer per request, so registration order does not matter.
 	vlcStart := time.Now()
 	s.vlcPlayer, _ = vlc.New() // nil if libvlc unavailable
+	s.applySavedEQ()
 	vlcSetup := time.Since(vlcStart)
 
 	// Every route goes through the route table (registerRoutes), which records it
@@ -768,6 +771,18 @@ func (s *APIServer) Start() error {
 		s.dm.BeginService()
 	}
 	s.eagerStart = s.drmReady && s.session.HasSession()
+	// Fill this machine's AutoEQ preset cache in the background, a couple of minutes after start so playback is not competed with.
+	// Resumable and polite (one request at a time); ADAM_AUTOEQ_WARM=0 turns it off.
+	if os.Getenv("ADAM_AUTOEQ_WARM") != "0" {
+		go func() {
+			select {
+			case <-s.shutdownCtx.Done():
+				return
+			case <-time.After(2 * time.Minute):
+			}
+			autoeq.Warm(s.shutdownCtx, 750*time.Millisecond)
+		}()
+	}
 
 	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", s.port))
 	if err == nil {

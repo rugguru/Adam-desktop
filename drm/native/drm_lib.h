@@ -73,6 +73,11 @@ void *drm_lib_open_kd_ctx(const char *adam_id, const char *uri);
  * Returns 0 on success. */
 int drm_lib_decrypt(void *kd_ctx, uint8_t *sample, uint32_t size);
 
+/* drm_lib_get_hls_url — the HLS master playlist URL the device library gets for adam_id, as a malloc'd string the caller
+ * frees, or NULL. Hi-res lossless tracks can list renditions there that the catalog master leaves out. Needs the
+ * FairPlay session (the lease manager); call it only through hybris_get_hls_url. */
+char *drm_lib_get_hls_url(const char *adam_id);
+
 /* drm_lib_is_recovery_active — 1 if lease recovery is in progress. */
 int drm_lib_is_recovery_active(void);
 
@@ -83,7 +88,7 @@ int drm_lib_debug_enabled(void);
     do { if (drm_lib_debug_enabled()) fprintf(stderr, __VA_ARGS__); } while (0)
 
 /* drm_lib_login — authenticate with Apple ID after drm_lib_init() has
- * already run (session-reuse path).  Calls login() on the existing reqCtx.
+ * already run (session-reuse path).  Calls adam_login() on the existing reqCtx.
  * Returns 0 on success, -1 on failure. */
 int drm_lib_login(const char *username, const char *password);
 

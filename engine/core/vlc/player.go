@@ -134,6 +134,30 @@ func (p *Player) playLocked() error {
 
 // Volume reports the live mixer state rather than the last slider request.
 // Together with not re-applying volume on every Load, this is from PR #1 (https://github.com/silentone12725/apple-music-linux/pull/1).
+// SetEqualizer sets libvlc's ten-band equalizer (preamp and band gains in dB), or removes it with nil. libvlc copies the
+// equalizer into the player, so ours is released at once.
+func (p *Player) SetEqualizer(preamp float32, amps *[10]float32) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.mp == nil {
+		return
+	}
+	if amps == nil {
+		C.libvlc_media_player_set_equalizer(p.mp, nil)
+		return
+	}
+	eq := C.libvlc_audio_equalizer_new()
+	if eq == nil {
+		return
+	}
+	C.libvlc_audio_equalizer_set_preamp(eq, C.float(preamp))
+	for i, a := range amps {
+		C.libvlc_audio_equalizer_set_amp_at_index(eq, C.float(a), C.uint(i))
+	}
+	C.libvlc_media_player_set_equalizer(p.mp, eq)
+	C.libvlc_audio_equalizer_release(eq)
+}
+
 func (p *Player) Volume() (int, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -205,6 +229,27 @@ func (p *Player) Time() (posMs, lengthMs int64, state string) {
 	lengthMs = int64(C.libvlc_media_player_get_length(p.mp))
 	state = vlcStateName(C.libvlc_media_player_get_state(p.mp))
 	return
+}
+
+// AudioStats returns libvlc's counters for the loaded media: audio blocks decoded, played and lost. ok is false when
+// nothing is loaded or libvlc has no statistics. A position that advances while decoded does not is playback with no
+// sound: the decoder is failing and the clock keeps running regardless.
+func (p *Player) AudioStats() (decoded, played, lost int64, ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.mp == nil {
+		return 0, 0, 0, false
+	}
+	media := C.libvlc_media_player_get_media(p.mp)
+	if media == nil {
+		return 0, 0, 0, false
+	}
+	defer C.libvlc_media_release(media)
+	var st C.libvlc_media_stats_t
+	if C.libvlc_media_get_stats(media, &st) == 0 {
+		return 0, 0, 0, false
+	}
+	return int64(st.i_decoded_audio), int64(st.i_played_abuffers), int64(st.i_lost_abuffers), true
 }
 
 // SourceEnded reports whether the attached source delivered all of its data and ended cleanly, as opposed to failing or

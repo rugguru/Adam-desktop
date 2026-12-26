@@ -4,15 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
+	"engine/core/autoeq"
+	"engine/core/eqplay"
+	"engine/core/pipeline"
 	"engine/core/vlc"
 	"engine/internal/vlog"
+	"engine/utils/alacstream"
 )
 
 // registerVLCRoutes wires the libvlc-backed playback control endpoints.
@@ -20,6 +28,7 @@ func (s *APIServer) registerVLCRoutes(t *routeTable) {
 	t.handleFunc("POST /api/v1/vlc/load", routeVLC, cors(s.handleVLCLoad))
 	t.handleFunc("POST /api/v1/vlc/pause", routeVLC, cors(s.handleVLCPause))
 	t.handleFunc("POST /api/v1/vlc/resume", routeVLC, cors(s.handleVLCResume))
+	t.handleFunc("POST /api/v1/radio/play", routeVLC, cors(s.handleRadioPlay))
 	t.handleFunc("POST /api/v1/vlc/stop", routeVLC, cors(s.handleVLCStop))
 	t.handleFunc("GET /api/v1/vlc/time", routeVLC, cors(s.handleVLCTime))
 	t.handleFunc("POST /api/v1/vlc/seek", routeVLC, cors(s.handleVLCSeek))
@@ -118,6 +127,12 @@ func (s *APIServer) handleVLCLoad(w http.ResponseWriter, r *http.Request) {
 	}
 	// A newer load, or a caller that has gone away, makes this one stale: it must not
 	// replace what is playing. The source it opened is only released.
+	// The exact EQ reads the file with ffprobe first, so it is built before the player is locked. From here the wrapper owns
+	// the file source: closing it closes both.
+	playSrc, exact := s.exactEQSource(src)
+	if exact != nil {
+		src = playSrc
+	}
 	loaded, err := s.vlcLoads.runIfCurrent(loadSeq, func() error {
 		if r.Context().Err() != nil {
 			return errLoadAbandoned
@@ -126,8 +141,18 @@ func (s *APIServer) handleVLCLoad(w http.ResponseWriter, r *http.Request) {
 			return errLoadReleased
 		}
 		vlog.Printf("[vlc] load in-process session=%s startMs=%d", req.SessionID, req.StartMs)
-		loadErr := s.vlcPlayer.LoadSource(src)
+		if exact != nil {
+			s.vlcPlayer.SetEqualizer(0, nil) // the exact chain does the EQ: libvlc's own must stay flat
+		} else {
+			s.applyEQToVLC(activeEQ()) // a track after an exact one goes back to the ten-band approximation
+		}
+		loadErr := s.vlcPlayer.LoadSource(playSrc)
+		if loadErr != nil && exact != nil {
+			exact.Close() // closes the file source too
+			src = nil
+		}
 		if loadErr == nil {
+			s.vlcExact.Store(exact)
 			s.vlcGate.set(req.SessionID)
 			if req.StartMs > 0 {
 				s.vlcPlayer.SetTime(req.StartMs)
@@ -185,7 +210,7 @@ func (s *APIServer) handleVLCTime(w http.ResponseWriter, r *http.Request) {
 	}
 	posMs, lengthMs, state := s.vlcPlayer.Time()
 	volume, muted := s.vlcPlayer.Volume()
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"posMs":    posMs,
 		"lengthMs": lengthMs,
 		"state":    state,
@@ -193,7 +218,13 @@ func (s *APIServer) handleVLCTime(w http.ResponseWriter, r *http.Request) {
 		"muted":    muted,
 		// eof: the source ended cleanly, so an "ended" state is the real end of the data, not a failed read.
 		"eof": s.vlcPlayer.SourceEnded(),
-	})
+	}
+	// audioPlayed is libvlc's count of audio buffers handed to the output. It stops while posMs advances when the decoder is
+	// failing, which is playback with no sound; absent when libvlc has no statistics.
+	if _, played, _, ok := s.vlcPlayer.AudioStats(); ok {
+		resp["audioPlayed"] = played
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *APIServer) handleVLCSeek(w http.ResponseWriter, r *http.Request) {
@@ -299,6 +330,12 @@ func (s *APIServer) openVLCSource(id, assetID, codec string) (vlc.Source, error)
 				f.Close()
 				return nil, err
 			}
+			if !cachedALACPlayable(f, fi, assetID, codec) || !cachedAtmosPlayable(f, fi, assetID, codec) {
+				// Noise decrypts "fine" and plays as silence, and a bad Atmos render ends at once; drop it so the loop makes it again.
+				f.Close()
+				s.diskCache.Remove(assetID, codec)
+				continue
+			}
 			return &fileSource{File: f, size: fi.Size()}, nil
 		}
 		if spw := s.diskCache.GetStreaming(assetID, codec); spw != nil {
@@ -321,6 +358,29 @@ func (s *APIServer) openVLCSource(id, assetID, codec string) (vlc.Source, error)
 	return nil, nil
 }
 
+// checkedALAC remembers the cache files (path, size, modification time) that already passed the audio check, so a
+// replay does not read the whole file again.
+var checkedALAC sync.Map
+
+// cachedALACPlayable reports whether a committed ALAC cache file holds real audio. A file that cannot be read as
+// fragments is kept: only a positive finding of noise (alacstream.ErrImplausibleAudio) condemns it.
+func cachedALACPlayable(f *os.File, fi os.FileInfo, assetID, codec string) bool {
+	if !strings.HasPrefix(codec, string(pipeline.CodecALAC)) {
+		return true
+	}
+	key := fmt.Sprintf("%s|%d|%d", f.Name(), fi.Size(), fi.ModTime().UnixNano())
+	if _, ok := checkedALAC.Load(key); ok {
+		return true
+	}
+	err := alacstream.ScanDecrypted(io.NewSectionReader(f, 0, fi.Size()))
+	if errors.Is(err, alacstream.ErrImplausibleAudio) {
+		log.Printf("[vlc] cached ALAC asset %s failed the audio check (%v); downloading it again", assetID, err)
+		return false
+	}
+	checkedALAC.Store(key, struct{}{})
+	return true
+}
+
 // fileSource adapts a committed cache file to vlc.Source. Reads never block,
 // so Abort is a no-op.
 type fileSource struct {
@@ -333,3 +393,41 @@ func (f *fileSource) Abort()      {}
 func (f *fileSource) Close()      { f.File.Close() }
 
 var _ vlc.Source = (*fileSource)(nil)
+
+// activeEQ is the EQ that should play now (the manual EQ, a device preset, or flat).
+func activeEQ() *autoeq.Settings {
+	manual, err := autoeq.LoadSettings()
+	if err != nil || manual == nil {
+		manual = &autoeq.Settings{}
+	}
+	a, _, _, _ := autoeq.Default.Active(manual)
+	return a
+}
+
+// exactEQSource wraps a committed lossless file so FFmpeg applies the parametric EQ at full precision instead of libvlc's ten
+// fixed bands. It is used only when an EQ is active, the track is a finished cache file, FFmpeg is installed and the file is
+// mono or stereo; anything else keeps the plain source and the approximation. ADAM_EXACT_EQ=0 turns it off.
+func (s *APIServer) exactEQSource(src vlc.Source) (vlc.Source, *eqplay.Source) {
+	fs, ok := src.(*fileSource)
+	if !ok || os.Getenv("ADAM_EXACT_EQ") == "0" {
+		return src, nil
+	}
+	chain := activeEQ().FFmpegChain()
+	if chain == "" {
+		return src, nil
+	}
+	ff, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		return src, nil
+	}
+	var ex *eqplay.Source
+	ex, err = eqplay.New(ff, fs.File.Name(), chain, func() {
+		fs.Close()
+		s.vlcExact.CompareAndSwap(ex, nil)
+	})
+	if err != nil {
+		log.Printf("[vlc] exact EQ unavailable for this track, using the ten-band approximation: %v", err)
+		return src, nil
+	}
+	return ex, ex
+}

@@ -42,9 +42,6 @@ typedef uint64_t drm_adam_id_t;
 int   drm_init(const drm_config *config);
 void  drm_shutdown(void);
 char *drm_get_account(void);
-char *drm_get_hls_url(drm_adam_id_t asset_id);
-int   drm_get_progressive_url(drm_adam_id_t asset_id, char **out_url, char **out_download_key, int *out_has_decryptor);
-int   drm_decrypt_itun(drm_adam_id_t asset_id, uint8_t *sample_data, uint32_t input_size, uint32_t *output_size);
 
 // ── hybris / Android library path (drm_hybris.c) ────────────────────────────
 int  hybris_backend_init(const char *linker_dir, const char *lib64_dir, const char *core_path);
@@ -54,6 +51,7 @@ int  hybris_fairplay_init(const char *base_dir, const char *device_info, const c
 const char *hybris_last_error(void);
 void *hybris_open_kd_ctx_from_uri(const char *adam, const char *uri, unsigned *epoch);
 int  hybris_backend_decrypt(void *ctx, unsigned epoch, uint8_t *data, uint32_t len);
+char *hybris_get_hls_url(const char *adam);
 
 // ── CGO bridge function pointers ────────────────────────────────────────────
 extern void adamplayBridgeAuth(char *ctype, char *buf, int size, void *ud);
@@ -72,6 +70,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/cgo"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -142,6 +141,18 @@ func (b *adamplayBackend) enter(gen uint64) (leave func(), err error) {
 	}
 	b.active++
 	return b.leave, nil
+}
+
+// enterInit counts a FairPlay initialisation as a call inside the library, so Stop waits for it before drm_shutdown.
+// Unlike enter it works while the backend is still starting; it refuses once a stop has begun since epoch was read.
+func (b *adamplayBackend) enterInit(epoch uint64) (leave func(), ok bool) {
+	b.st.Lock()
+	defer b.st.Unlock()
+	if b.stopEpoch.Load() != epoch {
+		return nil, false
+	}
+	b.active++
+	return b.leave, true
 }
 
 func (b *adamplayBackend) leave() {
@@ -375,6 +386,12 @@ func (b *adamplayBackend) runHybrisInit(baseDir, lib64Dir, hybrisLinkerDir strin
 		return setupError("the FairPlay libraries are not installed (looked in %s); restart Adam to download them, or run scripts/fetch-fairplay-libs.sh", lib64Dir)
 	}
 
+	leave, ok := b.enterInit(epoch)
+	if !ok {
+		return errBackendStopped
+	}
+	defer leave()
+
 	cLinker := C.CString(hybrisLinkerDir)
 	cLib64 := C.CString(lib64Dir)
 	hiRet := C.hybris_backend_init(cLinker, cLib64, nil)
@@ -577,6 +594,11 @@ func (b *adamplayBackend) RetryFairPlay(mut string) {
 		log.Printf("[drm] RetryFairPlay: wrote web MUT to MUSIC_TOKEN (%d bytes)", len(mut))
 	}
 	lib64Dir := filepath.Join(filepath.Dir(baseDir), "rootfs", "system", "lib64")
+	leave, ok := b.enterInit(epoch)
+	if !ok {
+		return
+	}
+	defer leave()
 	cBase := C.CString(baseDir)
 	cLib64 := C.CString(lib64Dir)
 	cDevice := deviceInfoCString(baseDir)
@@ -636,14 +658,18 @@ func (b *adamplayBackend) SetAuthSource(src AuthSource) {
 	b.authSrcV.Store(authSrcHolder{src})
 }
 
-// GetM3U8 returns the HLS URL for an asset
+// GetM3U8 returns the HLS master playlist URL the device library gets for an asset, from the FairPlay session's lease
+// manager (hybris_get_hls_url). It fails while FairPlay is not up, during a lease recovery and when Apple has no asset for
+// the id; the caller then keeps the catalog playlist. drm_get_hls_url, the flat API's own entry, stays a stub.
 func (b *adamplayBackend) GetM3U8(ctx context.Context, adamID uint64) (string, error) {
 	leave, err := b.enter(0)
 	if err != nil {
 		return "", err
 	}
 	defer leave()
-	cURL := C.drm_get_hls_url(C.drm_adam_id_t(adamID))
+	cAdam := C.CString(strconv.FormatUint(adamID, 10))
+	defer C.free(unsafe.Pointer(cAdam))
+	cURL := C.hybris_get_hls_url(cAdam)
 	if cURL == nil {
 		return "", fmt.Errorf("failed to get HLS URL for asset %d", adamID)
 	}
@@ -687,83 +713,6 @@ func (b *adamplayBackend) GetAccount(ctx context.Context) (AccountInfo, error) {
 	}
 
 	return account, nil
-}
-
-// GetProgressiveMVURL returns the progressive download URL and download key
-func (b *adamplayBackend) GetProgressiveMVURL(ctx context.Context, adamID uint64) (url string, downloadKey string, err error) {
-	leave, err := b.enter(0)
-	if err != nil {
-		return "", "", err
-	}
-	defer leave()
-
-	var cURL, cDK *C.char
-	var hasDecryptor C.int
-
-	ret := C.drm_get_progressive_url(
-		C.drm_adam_id_t(adamID),
-		&cURL,
-		&cDK,
-		&hasDecryptor,
-	)
-
-	if ret != 0 {
-		return "", "", fmt.Errorf("failed to get progressive URL for asset %d", adamID)
-	}
-
-	url = C.GoString(cURL)
-	C.free(unsafe.Pointer(cURL))
-
-	if cDK != nil {
-		downloadKey = C.GoString(cDK)
-		C.free(unsafe.Pointer(cDK))
-	}
-
-	// An empty downloadKey means the file is itun-encrypted and must be decrypted here.
-	// That needs the sinf data Apple returns with the asset; when the response carried
-	// none, no decryptor exists and the file cannot be played (verified live: the
-	// stored sinf boxes are stripped placeholders).
-	if downloadKey == "" && hasDecryptor == 0 {
-		return "", "", fmt.Errorf("asset %d: progressive file is itun-encrypted but Apple returned no sinf, so it cannot be decrypted", adamID)
-	}
-
-	return url, downloadKey, nil
-}
-
-// DecryptItunSamples decrypts itun-encrypted samples
-func (b *adamplayBackend) DecryptItunSamples(ctx context.Context, adamID uint64, samples [][]byte) ([][]byte, error) {
-	leave, err := b.enter(0)
-	if err != nil {
-		return nil, err
-	}
-	defer leave()
-	decrypted := make([][]byte, len(samples))
-
-	for i, sample := range samples {
-		if len(sample) == 0 {
-			continue
-		}
-		cSample := (*C.uint8_t)(unsafe.Pointer(&sample[0]))
-		var outSize C.uint32_t
-
-		ret := C.drm_decrypt_itun(
-			C.drm_adam_id_t(adamID),
-			cSample,
-			C.uint32_t(len(sample)),
-			&outSize,
-		)
-
-		if ret != 0 {
-			return nil, fmt.Errorf("itun decryption failed for sample %d with code %d", i, ret)
-		}
-
-		if int(outSize) > len(sample) {
-			return nil, fmt.Errorf("itun decryption of sample %d reported %d bytes for a %d byte sample", i, outSize, len(sample))
-		}
-		decrypted[i] = sample[:outSize]
-	}
-
-	return decrypted, nil
 }
 
 // defaultKeyURI is the key every ALAC init segment names; its context is shared by all tracks.
